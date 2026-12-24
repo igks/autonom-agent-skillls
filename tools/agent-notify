@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# ~/agent-kit/tools/agent-notify — send one Telegram message to the owner.
+#
+#   agent-notify <message> [chat-id] [parse-mode]
+#   agent-notify - [chat-id] [parse-mode]      read the message from stdin
+#
+# parse-mode is Markdown or HTML; leave it out for plain text.
+# Needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in config.local.sh.
+# If neither is set, the message is skipped and that is not an error.
+set -uo pipefail
+
+AGENT_HOME="${AGENT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+# shellcheck source=config.sh
+source "$AGENT_HOME/config.sh"
+
+message=${1:-}
+[ "$message" = "-" ] && message=$(cat)
+[ -n "$message" ] || { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+message=${message:0:4000}     # Telegram's limit is 4096 characters
+chat=${2:-$TELEGRAM_CHAT_ID}
+mode=${3:-}
+
+if [ -z "$TELEGRAM_BOT_TOKEN" ] && [ -z "$TELEGRAM_CHAT_ID" ]; then
+  echo "notifications are not set up, message skipped"
+  exit 0
+fi
+[ -n "$TELEGRAM_BOT_TOKEN" ] || { echo "TELEGRAM_BOT_TOKEN is not set in config.local.sh" >&2; exit 1; }
+[ -n "$chat" ] || { echo "TELEGRAM_CHAT_ID is not set in config.local.sh" >&2; exit 1; }
+
+args=(--data-urlencode "chat_id=$chat" --data-urlencode "text=$message")
+[ -n "$mode" ] && args+=(--data-urlencode "parse_mode=$mode")
+
+# Retries when Telegram is busy or slow, not when it rejects the message.
+# The URL holds the token, so it goes through stdin to stay out of the process list.
+if response=$(printf 'url = "%s/bot%s/sendMessage"\n' "$TELEGRAM_BASE_URL" "$TELEGRAM_BOT_TOKEN" \
+    | curl -sS --fail-with-body --max-time 15 --retry 4 --retry-max-time 60 -K - "${args[@]}" 2>/dev/null); then
+  echo "sent"
+else
+  reason=$(jq -rs 'last | .description // empty' <<< "$response" 2>/dev/null)
+  echo "Telegram did not accept the message: ${reason:-no answer}" >&2
+  exit 1
+fi

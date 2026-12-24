@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# ~/agent-kit/tools/agent-feedback — print new feedback on a PR as JSON. Run it inside the repo.
+#
+#   agent-feedback <pr-number> [github-login ...]
+#
+# Only feedback from OWNER (config.local.sh) and the logins given here is listed.
+# When it is handled, put "handled_line" in the "addressed:" comment on the PR.
+set -uo pipefail
+
+AGENT_HOME="${AGENT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+# shellcheck source=lib.sh
+source "$AGENT_HOME/lib.sh"
+
+[[ "${1:-}" =~ ^[0-9]+$ ]] || { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+pr_feedback "$@" || { echo "could not read the PR feedback from GitHub" >&2; exit 1; }

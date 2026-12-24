@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# ~/agent-kit/tools/agent-register — add, reset or remove a repo in the agent loop.
+#
+#   agent-register <plan-file> [repo-dir] [base-branch]
+#                                           register (or re-register) a repo with its plan
+#   agent-register --reset [repo-dir]       clear BLOCKED/PAUSED/DONE state so the loop picks it up again
+#   agent-register --remove [repo-dir]      stop the loop for this repo
+#
+# repo-dir defaults to the current folder, base-branch to the GitHub default branch.
+# The plan must be committed and pushed to the base branch.
+set -euo pipefail
+
+AGENT_HOME="${AGENT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+# shellcheck source=lib.sh
+source "$AGENT_HOME/lib.sh"
+
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -ge 1 ] || usage
+
+repo_root() { (cd "${1:-.}" && git rev-parse --show-toplevel); }
+
+# The loop deletes uncommitted files and branches from origin/<base>, so the plan must be there.
+check_plan_pushed() {
+  local dir=$1 plan=$2 base=$3
+  if ! git -C "$dir" ls-files --error-unmatch -- "$plan" >/dev/null 2>&1; then
+    echo "plan is not tracked by git: $plan" >&2
+  elif [ -n "$(git -C "$dir" status --porcelain -- "$plan")" ]; then
+    echo "plan has uncommitted changes: $plan" >&2
+  elif ! git -C "$dir" fetch -q --prune origin; then
+    echo "can't fetch from origin, so the plan can't be checked; try again" >&2
+    return 1
+  elif [ -n "$(git -C "$dir" log --format=%h HEAD --not --remotes=origin -- "$plan")" ]; then
+    echo "plan has commits that are not pushed: $plan" >&2
+  elif ! git -C "$dir" cat-file -e "origin/$base:$plan" 2>/dev/null; then
+    echo "plan is not on origin/$base: $plan" >&2
+  else
+    return 0
+  fi
+  echo "commit the plan, get it onto '$base' on GitHub (push or merge), then register again" >&2
+  return 1
+}
+
+remove_line() {
+  local dir=$1 tmp
+  touch "$REGISTRY"
+  tmp=$(mktemp)
+  awk -F'|' -v d="$dir" '$1 != d' "$REGISTRY" > "$tmp" && mv "$tmp" "$REGISTRY"
+}
+
+case "$1" in
+  --remove)
+    dir=$(repo_root "${2:-.}")
+    remove_line "$dir"
+    clear_state "$(repo_key "$dir")"
+    echo "removed: $dir"
+    ;;
+  --reset)
+    dir=$(repo_root "${2:-.}")
+    clear_state "$(repo_key "$dir")"
+    echo "reset: $dir (picked up on the next tick)"
+    ;;
+  -h|--help) usage ;;
+  *)
+    plan=$1
+    dir=$(repo_root "${2:-.}")
+    [ -f "$dir/$plan" ] || { echo "plan not found: $dir/$plan" >&2; exit 1; }
+    (cd "$dir" && gh repo view --json nameWithOwner -q .nameWithOwner >/dev/null) \
+      || { echo "gh can't see this repo's GitHub remote (check origin and gh auth)" >&2; exit 1; }
+    base=${3:-$(cd "$dir" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name)}
+    [ -n "$base" ] || { echo "can't find the default branch; pass it: agent-register <plan-file> <repo-dir> <base-branch>" >&2; exit 1; }
+    check_plan_pushed "$dir" "$plan" "$base" || exit 1
+    command -v "$AGENT" >/dev/null || { echo "warning: $AGENT not found; add its folder to PATH in config.local.sh" >&2; }
+
+    name=$(repo_key "$dir")
+    touch "$REGISTRY"
+    others=$(awk -F'|' -v d="$dir" '$1 != d {print $1}' "$REGISTRY" 2>/dev/null | xargs -r -n1 basename)
+    if grep -qx "$name" <<< "$others"; then
+      echo "another registered repo is also named '$name'; rename one folder first" >&2; exit 1
+    fi
+
+    remove_line "$dir"
+    echo "$dir|$plan" >> "$REGISTRY"
+    clear_state "$name"
+    echo "registered: $dir  plan: $plan"
+    echo "WARNING: only the loop should use this folder. Uncommitted work in it is deleted on every run."
+    echo "The agent starts on the next tick (within 5 minutes). Check with: agent-status"
+    ;;
+esac

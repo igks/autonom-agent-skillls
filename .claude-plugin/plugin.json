@@ -1,0 +1,5 @@
+{
+  "name": "agent-kit",
+  "version": "0.1.0",
+  "description": "Skills to write a plan, execute it one pull request at a time, and resolve PR comments"
+}

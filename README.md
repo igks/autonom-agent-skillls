@@ -1,0 +1,283 @@
+# agent-kit
+
+Skills and a small cron loop that let a coding agent work through a written plan, one pull request at a time. You stay in control by reviewing and merging.
+
+1. `create-plan` writes a plan with phases and tasks.
+2. You put the plan on GitHub and register the repo.
+3. Every 5 minutes the loop checks GitHub. When there is work, it starts the agent.
+4. The agent does one phase: tests first, one commit per task, then one pull request.
+5. You **merge** to approve and start the next phase, or **comment** to ask for changes.
+
+It works with **Kilo** or **Claude Code**. You only need one of them.
+
+> **Before you start**
+>
+> - The loop starts the agent with permission checks off, so it runs commands without asking. Use a machine or user account where that is acceptable.
+> - Each registered repo needs a folder that **only the loop uses**. Uncommitted work in it is deleted on every run.
+> - Protect your main branch on GitHub, so that only you can merge.
+
+## Setup
+
+These steps are for Ubuntu or Debian. Run them as the user that will run the loop, not as root.
+
+### 1. Prerequisites
+
+```bash
+sudo apt update
+sudo apt install -y git gh jq curl cron
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+gh auth login
+gh auth setup-git
+```
+
+Then add the folders for the kit and your agent to your `PATH`, so you can run their commands by name. This adds to your existing `PATH` and replaces nothing:
+
+```bash
+echo 'export PATH="$HOME/agent-kit/tools:$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"' >> ~/.bashrc
+export PATH="$HOME/agent-kit/tools:$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"
+```
+
+Also install whatever your projects need to run their tests, such as Node.js.
+
+**Check:** you are logged in to GitHub.
+
+```bash
+gh auth status
+```
+
+### 2. Get the kit
+
+```bash
+git clone https://github.com/igks/autonom-coding-agent.git ~/agent-kit
+```
+
+Clone it to exactly `~/agent-kit`: cron and the skills look for the scripts there.
+
+**Check:** this prints the path of the script.
+
+```bash
+command -v agent-status
+```
+
+### 3. Set up your agent
+
+Follow **one** option only: [A for Kilo](#option-a-kilo) or [B for Claude Code](#option-b-claude-code). The `ln` command makes the kit's skills available to the agent. If it says "File exists", move the old file or folder away and run it again.
+
+#### Option A: Kilo
+
+Kilo is installed with npm. If `node -v` does not work yet, install Node.js first:
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+sudo apt install -y nodejs
+```
+
+Install Kilo in your home folder, log in and link the skills:
+
+```bash
+mkdir -p ~/.npm-global
+npm config set prefix ~/.npm-global
+npm install -g @kilocode/cli
+kilo auth login
+mkdir -p ~/.kilo/skills
+ln -sT ~/agent-kit ~/.kilo/skills/agent-kit
+```
+
+**Check:** the first command prints `create-plan`, `execute-plan` and `resolve-pr`. The second lists the free models.
+
+```bash
+kilo debug skill 2>/dev/null | jq -r '.[].name' | grep -xE 'create-plan|execute-plan|resolve-pr'
+kilo models | grep free
+```
+
+Continue with step 4.
+
+#### Option B: Claude Code
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash
+claude auth login
+mkdir -p ~/.claude/skills
+ln -sT ~/agent-kit ~/.claude/skills/agent-kit
+```
+
+**Check:** you are logged in, and the second command lists `create-plan`, `execute-plan` and `resolve-pr` under Skills.
+
+```bash
+claude auth status
+claude plugin details agent-kit@skills-dir
+```
+
+### 4. Add your settings
+
+```bash
+cd ~/agent-kit/tools
+cp config.local.example.sh config.local.sh
+chmod 600 config.local.sh
+nano config.local.sh
+```
+
+Set these two. Everything else is optional, and git ignores this file.
+
+| Setting | Value                                            |
+| ------- | ------------------------------------------------ |
+| `OWNER` | Your GitHub login                                |
+| `AGENT` | `kilo` or `claude`, the one you set up in step 3 |
+
+Without a `MODELS` setting, the loop uses these:
+
+| Agent       | Models                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------- |
+| Kilo        | `openrouter/openrouter/free`, then `kilo/kilo-auto/free`. Use only names that `kilo models` lists |
+| Claude Code | `sonnet`. Every run counts toward your Claude plan or API costs                                   |
+
+**Check:** this prints an empty table, without errors.
+
+```bash
+agent-status
+```
+
+### 5. Set up messages (optional)
+
+The kit can send you a Telegram message when a pull request is ready, when your comments are addressed, or when a repo is blocked, paused or complete. Nothing extra needs to be installed. If you skip this step, messages are skipped and everything else works.
+
+1. In Telegram, message `@BotFather`, send `/newbot` and copy the token.
+2. Send any message to your new bot.
+3. Open `https://api.telegram.org/bot<token>/getUpdates` in a browser and copy the number at `chat` → `id`.
+4. Put both in `config.local.sh` as `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, without the `#` at the start of the lines.
+
+**Check:** it prints `sent` and the message arrives.
+
+```bash
+agent-notify "hello from agent-kit"
+```
+
+### 6. Start the loop
+
+```bash
+(crontab -l 2>/dev/null; echo '*/5 * * * * $HOME/agent-kit/tools/agent-tick.sh') | crontab -
+```
+
+**Check:** the line is there, and cron is running.
+
+```bash
+crontab -l
+systemctl is-active cron
+```
+
+Setup is done. With no repos registered, the loop does nothing.
+
+## Your first plan
+
+Try it on a small test repo first.
+
+1. Clone the repo into a folder only the loop will use:
+
+   ```bash
+   git clone https://github.com/<you>/<repo>.git ~/apps/<repo>
+   cd ~/apps/<repo>
+   ```
+
+2. Start your agent in that folder (`kilo` or `claude`) and describe the work:
+
+   ```
+   plan to add rate limiting to the login endpoint
+   ```
+
+3. Read `.plan/PLAN_<name>.md` and settle the open decisions. The agent follows this file closely, so this is where your review matters most.
+
+4. Put the plan on the main branch. If the branch is protected, use a pull request.
+
+   ```bash
+   git add .plan
+   git commit -m "plan: rate limiting"
+   git push
+   ```
+
+5. Register it:
+
+   ```bash
+   agent-register .plan/PLAN_<name>.md
+   ```
+
+6. Wait for the next tick, or start one now. It returns when the agent has finished, which can take a long time.
+
+   ```bash
+   agent-tick.sh
+   ```
+
+7. Review the pull request:
+   - **Merge it** to approve the phase and start the next one.
+   - **Comment** to ask for changes, in the conversation, on a line, or in a review. Say which file you mean when you comment in the conversation.
+   - Closing it without merging blocks the repo.
+
+After the last phase, the agent opens one more pull request that marks the plan as complete.
+
+## Day to day
+
+| Command                                                          | What it does                                    |
+| ---------------------------------------------------------------- | ----------------------------------------------- |
+| `agent-status`                                                   | Show every repo and what it is waiting for      |
+| `agent-register <plan> [folder] [base-branch]`                   | Add a repo, or give it a new plan               |
+| `agent-register --reset [folder]`                                | Start again after `BLOCKED`, `PAUSED` or `DONE` |
+| `agent-register --remove [folder]`                               | Stop working on a repo                          |
+| `agent-feedback <pr>`                                            | Show the comments the agent has not handled yet |
+| `tail -f ~/agent-kit/tools/logs/tick.log`                        | Follow the loop                                 |
+
+| Status         | Meaning                       | What to do                                 |
+| -------------- | ----------------------------- | ------------------------------------------ |
+| `START`        | Registered, not run yet       | Wait for the next tick                     |
+| `PHASE_CLOSED` | A pull request is ready       | Review it                                  |
+| `FIXED`        | Your comments were handled    | Review it again                            |
+| `WAITING`      | Still waiting for your review | Review it                                  |
+| `FAILED`       | The last run did not finish   | Nothing, it tries again                    |
+| `PAUSED`       | Several runs failed in a row  | Read the log; it tries again after 6 hours |
+| `BLOCKED`      | The agent needs you           | Fix the cause, then use `--reset`          |
+| `DONE`         | The plan is complete          | Merge the last pull request                |
+
+To work on a pull request that is not part of a plan, open the agent in that repo and say `resolve pr 42`.
+
+## Update
+
+```bash
+cd ~/agent-kit
+git pull
+```
+
+Scripts and skills update together. Compare `tools/config.local.example.sh` with your `config.local.sh` for new settings.
+
+## Uninstall
+
+```bash
+crontab -l | grep -v agent-tick.sh | crontab -
+rm ~/.kilo/skills/agent-kit      # Kilo
+rm ~/.claude/skills/agent-kit    # Claude Code
+```
+
+Run only the `rm` line for your agent, and remove `$HOME/agent-kit/tools:` from the `PATH` line in `~/.bashrc`. Your settings, logs and repo list stay in `~/agent-kit/tools` until you delete `~/agent-kit`.
+
+## Changing the kit
+
+Run the tests after every change to `tools/` or this README. They take a few seconds and use stand-ins for GitHub, the agent and Telegram, so they never touch your repos or send messages.
+
+```bash
+tests/run.sh
+shellcheck -x -P tools:tests tools/*.sh tools/agent-* tests/*.sh
+```
+
+The tests need `python3`. `shellcheck` is optional: `sudo apt install shellcheck`.
+
+## Troubleshooting
+
+| Problem                                       | Likely cause                                                                                                                          |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent-status: command not found`             | Open a new terminal, or run the `PATH` lines in step 1                                                                                |
+| `OWNER is not set` or `AGENT must be ...`     | Step 4 is not done                                                                                                                    |
+| Nothing happens                               | See if `agent-status` shows a cooldown, then read `tick.log`. No `tick.log` lines at all: check `crontab -l`                          |
+| It works by hand but not from cron            | cron can't find your agent, `node` or `gh`. Run `command -v kilo claude node gh` and add those folders to `PATH` in `config.local.sh` |
+| `could not clean or fetch the repo`           | GitHub can't be reached or the login expired. Run `gh auth status`, then `git fetch` in the repo                                      |
+| `gh` works by hand, but cron is not logged in | The login is in your desktop keyring. Run `gh auth login --insecure-storage`, which saves it in a file in your home folder            |
+| `plan is not on origin/...`                   | Push or merge the plan to the main branch first                                                                                       |
+| Cooldown after every run                      | No model gave a result. Read the newest file in `~/agent-kit/tools/logs`, and check your `MODELS` names                               |
+| A comment is ignored                          | Only comments by `OWNER` count, and text on an approval does not                                                                      |

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# ~/agent-kit/tools/agent-status — show what each registered repo is waiting on.
+set -uo pipefail
+
+AGENT_HOME="${AGENT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+# shellcheck source=lib.sh
+source "$AGENT_HOME/lib.sh"
+
+if in_cooldown; then
+  echo "cooldown until $(date -d "@$(cat "$COOLDOWN_FILE")" '+%F %T')"
+  echo
+fi
+
+flock -n "$AGENT_HOME/.lock" true 2>/dev/null || echo "(a tick is running now)"
+
+printf '%-24s %-20s %-5s %-18s %s\n' REPO LAST_RESULT FAILS PHASE_PR PLAN
+load_registry
+for line in "${REPO_LINES[@]}"; do
+  dir=${line%%|*}; plan=${line#*|}; name=$(repo_key "$dir")
+  result=$(get_state "$name" result START)
+  fails=$(get_state "$name" fails 0)
+  if [ "$result" = PAUSED ]; then
+    result="PAUSED>$(date -d "@$(get_state "$name" until 0)" '+%d %H:%M')"
+  fi
+  pr="-"
+  if [ -d "$dir/.git" ]; then
+    info=$(cd "$dir" && latest_phase_pr "$plan" 2>/dev/null) || info=""
+    [ -n "$info" ] && pr="#$info"
+  else
+    pr="(folder missing)"
+  fi
+  printf '%-24s %-20s %-5s %-18s %s\n' "$name" "$result" "$fails" "$pr" "$plan"
+done
+
+echo
+echo "Plan progress per repo: open the plan file's Status Board. Logs: $LOG_DIR"

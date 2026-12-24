@@ -1,0 +1,34 @@
+# Agent loop runtime data (recreated by tools/lib.sh and agent-register)
+/tools/.lock
+/tools/logs/
+/tools/state/
+
+# Machine-specific registry of repos and plans
+/tools/repos.txt
+
+# Personal settings, may hold a Telegram token
+/tools/config.local.sh
+
+# Secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+
+# Logs, temp and backup files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Dependencies
+node_modules/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
