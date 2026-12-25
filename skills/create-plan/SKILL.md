@@ -94,10 +94,10 @@ Everything `execute-plan` must know about this project and can't know by itself.
 Tell the owner the file path, the open decisions, and the next steps:
 
 1. Review the plan and answer the open decisions.
-2. Commit it and get it onto the base branch on GitHub.
-3. Run it, either way:
-   - Interactive: `execute .plan/PLAN_<slug>.md`
-   - Unattended: `~/agent-kit/tools/agent-register .plan/PLAN_<slug>.md`. This refuses a plan that isn't on the base branch.
+2. Run it, one of these ways:
+   - Unattended, with a plan PR: `~/agent-kit/tools/agent-plan publish .plan/PLAN_<slug>.md`. It opens a pull request with only the plan. Merging it starts phase 1.
+   - Unattended, without a plan PR: commit the plan, get it onto the base branch on GitHub, then run `~/agent-kit/tools/agent-register .plan/PLAN_<slug>.md`. This refuses a plan that isn't on the base branch.
+   - Interactive: commit the plan, get it onto the base branch on GitHub, then say `execute .plan/PLAN_<slug>.md`.
 
 ## Example output
 
