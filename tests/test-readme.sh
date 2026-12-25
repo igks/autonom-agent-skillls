@@ -7,7 +7,7 @@ use_fakes
 unset AGENT_HOME       # from here on, scripts must find their own folder
 README="$KIT/README.md"
 
-commands() { sed -n "/^#* *$1/,/^#* *$2/p" "$README" | awk '/^```bash/ {f=1; next} /^```/ {f=0} f'; }
+commands() { sed -n "/^#* *$1/,/^#* *$2/p" "$README" | awk '/^ *```bash/ {f=1; next} /^ *```/ {f=0} f'; }
 
 # What a clone would contain.
 mkdir "$HOME/agent-kit"
@@ -29,6 +29,15 @@ link_test claude "$(commands "Option B" "4\\." | grep -E "$link_lines")" "$(comm
 
 bash -e <<< "$(commands "1\\." "2\\." | grep '^echo .*bashrc')"
 check "PATH line makes the commands available" '(source "$HOME/.bashrc"; command -v agent-status) | grep -x "$HOME/agent-kit/tools/agent-status" > /dev/null'
+
+# The bot's service, with a stand-in for systemctl and loginctl.
+for tool in systemctl sudo; do printf '#!/bin/sh\necho "%s $*" >> "%s/service"\n' "$tool" "$T" > "$T/bin/$tool"; chmod +x "$T/bin/$tool"; done
+unit="$HOME/.config/systemd/user/agent-bot.service"
+env PATH="$T/bin:$PATH" USER=me bash -e <<< "$(commands "Plan from Telegram" "Day to day" | grep -E '^ *(mkdir|cp|systemctl|sudo) ')"
+check "bot: the service is installed and starts agent-bot" \
+  'grep -qx "ExecStart=%h/agent-kit/tools/agent-bot" "$unit" && [ -x "$HOME/agent-kit/tools/agent-bot" ] && grep -q "enable --now agent-bot" "$T/service"'
+env PATH="$T/bin:$PATH" bash -e <<< "$(commands Uninstall "Changing the kit" | grep -E 'agent-bot')"
+check "bot: uninstall removes the service" '[ ! -e "$unit" ] && grep -q "disable --now agent-bot" "$T/service"'
 
 cp "$T/tools/config.local.sh" "$HOME/agent-kit/tools/"
 make_repo

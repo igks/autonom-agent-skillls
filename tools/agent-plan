@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
-# ~/agent-kit/tools/agent-plan — put a plan on GitHub as a pull request that starts it when merged.
+# ~/agent-kit/tools/agent-plan — write plans, and put them on GitHub as a pull request that starts them when merged.
 #
 #   agent-plan publish <plan-file> [repo-dir] [base-branch]
 #                                      open a pull request with only the plan
-#   agent-plan cancel [repo-dir]       forget the plan PR, so merging it starts nothing
-#   agent-plan check                   used by the loop: start plans whose PR is merged
+#   agent-plan cancel [repo]           end the planning chat, or forget the plan PR so merging it starts nothing
+#   agent-plan repos                   list the repos in PROJECTS_ROOT and what they are doing
 #
-# repo-dir defaults to the current folder, base-branch to the GitHub default branch.
+# Used by the Telegram bot, with the owner's text on stdin:
+#   agent-plan start <repo>            start a planning chat
+#   agent-plan say <repo>              answer in the chat
+#   agent-plan new <name>              create a GitHub repo and its folder, then start a planning chat
+#
+# Used by the loop:
+#   agent-plan check                   start merged plans, and revise plans after comments
+#
+# repo is a folder name in PROJECTS_ROOT; for cancel also a folder, by default the current one.
 set -uo pipefail
 
 AGENT_HOME="${AGENT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 # shellcheck source=lib.sh
 source "$AGENT_HOME/lib.sh"
 
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 die() { echo "$*" >&2; exit 1; }
 
 repo_root() { (cd "${1:-.}" && git rev-parse --show-toplevel); }
@@ -24,6 +32,47 @@ other_changes() {
   for file in "$@"; do exclude+=(":(exclude,literal)$file"); done
   git status --porcelain -uall -- . "${exclude[@]}"
 }
+
+# plan/<slug>, with the same slug as the phase branches.
+plan_branch() {
+  local slug
+  slug=$(branch_prefix "$1"); slug=${slug#phase/}
+  echo "plan/${slug%/}"
+}
+
+# Is this repo free for a new plan? Exits with the reason if not. Changes nothing.
+require_idle() {
+  local dir=$1 name=$2 line status
+  status=$(plan_get "$name" status)
+  case "$status" in
+    "") ;;
+    CHATTING) die "a planning chat is already open for this repo" ;;
+    *) die "this repo already has a plan on its way: $(plan_get "$name" plan) ($status, PR #$(plan_get "$name" pr))" ;;
+  esac
+  load_registry
+  for line in "${REPO_LINES[@]}"; do
+    if [ "${line%%|*}" = "$dir" ]; then
+      [ "$(get_state "$name" result START)" = DONE ] \
+        || die "this repo is still busy with ${line#*|}; see agent-status"
+    elif [ "$(repo_key "${line%%|*}")" = "$name" ]; then
+      die "another registered repo is also named '$name'; rename one folder first"
+    fi
+  done
+}
+
+# Checks the base branch and leaves its name in BASE. Fetches, but changes nothing in the folder.
+require_base() {
+  BASE=${1:-$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name)}
+  [ -n "$BASE" ] || die "can't find the default branch on GitHub; check origin and gh auth status"
+  git fetch -q --prune origin || die "can't fetch from origin; try again"
+  git rev-parse -q --verify "refs/remotes/origin/$BASE" > /dev/null || die "origin has no branch named $BASE"
+  if git rev-parse -q --verify "refs/heads/$BASE" > /dev/null \
+      && ! git merge-base --is-ancestor "refs/heads/$BASE" "refs/remotes/origin/$BASE"; then
+    die "$BASE has commits that are not on GitHub; push them first"
+  fi
+}
+
+go_to_base() { git checkout -q "$1" && git merge -q --ff-only "refs/remotes/origin/$1"; }
 
 # ---- publish ----------------------------------------------------------------
 
@@ -52,8 +101,8 @@ plan_pr_body() {
   cat <<'BODY'
 **What to do**
 
-- **Merge** to approve the plan, accept the defaults above and start phase 1.
-- **Edit** the plan file on this branch to change it.
+- **Merge** to approve the plan, accept the defaults of the open decisions and start phase 1.
+- **Comment** to ask for changes, here, on a line, or in a review. The plan is updated within a few minutes. You can also edit the plan file on this branch.
 - **Close** this pull request to drop the plan.
 BODY
 }
@@ -78,7 +127,7 @@ undo_publish() {
 }
 
 publish() {
-  local dir base name line slug ref changes prs pr url title body="" status
+  local dir name
   PLAN=${1#./}
   dir=$(repo_root "${2:-.}") || exit 1
   cd "$dir" || exit 1
@@ -90,37 +139,27 @@ publish() {
   if [ ! -f "$PLAN" ] || [ -L "$PLAN" ]; then die "plan not found: $dir/$PLAN"; fi
 
   lock_repo "$name" || die "this folder is in use by the loop or another agent-plan; try again later"
+  require_idle "$dir" "$name"
+  publish_plan "$dir" "$name" "${3:-}"
+  echo "WARNING: once the plan is merged, only the loop should use this folder. Uncommitted work in it is deleted on every run."
+}
 
-  status=$(plan_get "$name" status)
-  [ -z "$status" ] || die "this repo already has a plan on its way: $(plan_get "$name" plan) ($status, PR #$(plan_get "$name" pr))"
-  load_registry
-  for line in "${REPO_LINES[@]}"; do
-    if [ "${line%%|*}" = "$dir" ]; then
-      [ "$(get_state "$name" result START)" = DONE ] \
-        || die "this repo is still busy with ${line#*|}; see agent-status"
-    elif [ "$(repo_key "${line%%|*}")" = "$name" ]; then
-      die "another registered repo is also named '$name'; rename one folder first"
-    fi
-  done
+# Opens the PR for PLAN and records it. The caller holds the repo lock and has checked that the repo is free.
+publish_plan() {
+  local dir=$1 name=$2 base slug ref changes prs pr url="" title body from
 
   git check-ignore -q -- "$PLAN" && die "the plan is ignored by git, see .gitignore: $PLAN"
   changes=$(other_changes "$PLAN")
   [ -z "$changes" ] || die "commit or remove these files first, because the loop will delete them:
 $changes"
 
-  base=${3:-$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name)}
-  [ -n "$base" ] || die "can't find the default branch on GitHub; check origin and gh auth status"
-  git fetch -q --prune origin || die "can't fetch from origin; try again"
-  git rev-parse -q --verify "refs/remotes/origin/$base" > /dev/null || die "origin has no branch named $base"
-  if git rev-parse -q --verify "refs/heads/$base" > /dev/null \
-      && ! git merge-base --is-ancestor "refs/heads/$base" "refs/remotes/origin/$base"; then
-    die "$base has commits that are not on GitHub; push them first"
-  fi
+  require_base "$3"
+  base=$BASE
   git cat-file -e "refs/remotes/origin/$base:$PLAN" 2> /dev/null \
     && die "$PLAN is already on $base; use agent-register, or another name for a new plan"
 
-  slug=$(branch_prefix "$PLAN"); slug=${slug#phase/}; slug=${slug%/}
-  ref="plan/$slug"
+  ref=$(plan_branch "$PLAN")
+  slug=${ref#plan/}
   prs=$(gh pr list --head "$ref" --state all --limit 50 --json number,state,headRefName,isCrossRepository \
     --jq ".[] | select(.headRefName == \"$ref\" and (.isCrossRepository | not)) | \"\(.number) \(.state)\"") \
     || die "can't read the pull requests from GitHub; try again"
@@ -128,7 +167,6 @@ $changes"
   [ -z "$prs" ] || [ -n "$pr" ] || die "an earlier plan already used the branch $ref; give this plan another name"
 
   # An earlier try may have left the branch here or on GitHub. Continue only if it holds nothing but the plan.
-  local from
   for from in "refs/heads/$ref" "refs/remotes/origin/$ref"; do
     git rev-parse -q --verify "$from" > /dev/null || continue
     changes=$(git diff --name-only "refs/remotes/origin/$base...$from") || die "can't compare $ref with $base"
@@ -170,14 +208,356 @@ $changes"
   [ "$(plan_get "$name" status)" = PR_OPEN ] || die "pull request #$pr is open, but it could not be recorded in $PLANNING_DIR"
 
   BRANCH=""                           # published: nothing to undo from here on
-  if git checkout -q "$base" && git merge -q --ff-only "refs/remotes/origin/$base"; then
+  if go_to_base "$base"; then
     git branch -q -D "$ref"
   else
     echo "warning: could not go back to $base" >&2
   fi
   echo "plan PR #$pr is open${url:+: $url}"
-  echo "Merge it to start phase 1. The loop checks every 5 minutes."
-  echo "WARNING: from then on only the loop should use this folder. Uncommitted work in it is deleted on every run."
+  echo "Merge it to start phase 1, or comment on it to change the plan. The loop checks every 5 minutes."
+}
+
+# ---- the planner ------------------------------------------------------------
+
+ANSWER_FORMAT='{"type":"object","properties":{"status":{"type":"string","enum":["question","ready"]},"message":{"type":"string"}},"required":["status","message"],"additionalProperties":false}'
+
+# The last JSON answer in a text. Kilo can't enforce a format, and small models add text around the
+# JSON or put real line breaks inside it, which jq refuses.
+find_answer() {
+  python3 -I -c '
+import json, sys
+text, found, start = sys.stdin.read(), None, 0
+decoder = json.JSONDecoder(strict=False)
+while (start := text.find("{", start)) >= 0:
+    try:
+        value, end = decoder.raw_decode(text, start)
+        if isinstance(value, dict) and "status" in value:
+            found = value
+        start = end
+    except ValueError:
+        start += 1
+if found:
+    print(json.dumps(found))'
+}
+
+# Asks the planner in the current folder. It can read the repo and write in .plan/, nothing else.
+#   ask_planner <repo> <prompt> [session]
+# Sets STATUS, MESSAGE and SESSION. On failure, MESSAGE is the reason for the owner.
+ask_planner() {
+  local name=$1 prompt=$2 session=${3:-} try out pid rc text answer cmd agent
+  STATUS="" MESSAGE="" SESSION=$session
+  for try in 1 2; do
+    out="$LOG_DIR/$name-plan-$(date +%Y%m%d-%H%M%S)-$try.log"
+    log "$name: planner=$PLANNER model=$PLAN_MODEL log=$out"
+    if [ "$PLANNER" = claude ]; then
+      cmd=(claude -p --restricted --strict-mcp-config --permission-mode dontAsk
+        --tools "Read,Glob,Grep,Write,Edit"
+        --allowedTools Read Glob Grep "Edit(/.plan/**)" "Write(/.plan/**)"
+        --disallowedTools "Read(**/.env*)"
+        --json-schema "$ANSWER_FORMAT" --output-format json --model "$PLAN_MODEL")
+      [ -n "$SESSION" ] && cmd+=(--resume "$SESSION")
+    else
+      # The random name keeps a project's own Kilo settings from loosening these rules.
+      # grep stays denied: it shows .env files even when reading them is denied.
+      agent="kit-planner-$RANDOM$RANDOM"
+      export KILO_CONFIG_CONTENT="{\"agent\":{\"$agent\":{\"mode\":\"primary\",\"description\":\"Writes plans\",\"permission\":{\"*\":\"deny\",
+        \"read\":{\"*\":\"allow\",\"*.env\":\"deny\",\"*.env.*\":\"deny\",\"*.envrc\":\"deny\"},\"glob\":\"allow\",\"list\":\"allow\",\"grep\":\"deny\",
+        \"external_directory\":\"deny\",\"edit\":{\"*\":\"deny\",\".plan/*\":\"allow\"}}}}}"
+      cmd=(kilo run --auto --format json --agent "$agent" -m "$PLAN_MODEL")
+      [ -n "$SESSION" ] && cmd+=(-s "$SESSION")
+      cmd+=("$prompt")
+    fi
+
+    # In the background, so that cancel can stop it. It does not keep the repo locked.
+    env -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID \
+      timeout --kill-after=10s "$PLAN_TIMEOUT" "${cmd[@]}" < <([ "$PLANNER" = claude ] && printf '%s' "$prompt") > "$out" 2>&1 8>&- 6>&- &
+    pid=$!
+    plan_set "$name" turn "$pid"
+    [ -z "$(plan_get "$name" cancelled)" ] || kill "$pid" 2> /dev/null
+    wait "$pid"; rc=$?
+    [ -z "$(plan_get "$name" cancelled)" ] || { MESSAGE="cancelled"; return 1; }
+    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+      MESSAGE="The planner did not finish within $PLAN_TIMEOUT."
+      return 1
+    fi
+
+    if [ "$PLANNER" = claude ]; then
+      answer=$(jq -cR 'fromjson? | select(.is_error == false) | .structured_output // empty' "$out" | tail -1)
+      text=$(jq -rR 'fromjson? | .result // empty | tostring' "$out" | tail -1)
+      SESSION=$(jq -rR 'fromjson? | .session_id // empty' "$out" | tail -1)
+    else
+      text=$(jq -nrR '[inputs | fromjson? | select(.type == "text") | .part.text] | last // ""' "$out")
+      answer=$(find_answer <<< "$text")
+      SESSION=$(jq -rR 'fromjson? | .sessionID // empty' "$out" | tail -1)
+      [ -n "$text" ] || text=$(jq -rR 'fromjson? | select(.type == "error") | .error | (.data.message // .message // tostring)' "$out" | tail -1)
+    fi
+    if jq -e '(.status | IN("question", "ready")) and (.message | type == "string" and length > 0)' <<< "$answer" > /dev/null 2>&1; then
+      STATUS=$(jq -r .status <<< "$answer")
+      MESSAGE=$(jq -r .message <<< "$answer")
+      return 0
+    fi
+    log "$name: no usable answer from the planner (exit $rc)"
+    # Only an answer in the wrong format is worth asking again.
+    if [ "$rc" != 0 ] || [ -z "$SESSION" ] || [ -z "$text" ]; then break; fi
+    prompt="Your last answer had the wrong format. Answer again with only one JSON object: {\"status\": \"question\" or \"ready\", \"message\": \"...\"}"
+  done
+  MESSAGE="The planner gave no usable answer. ${text:0:300}"
+  return 1
+}
+
+# Kilo adds a "$schema" line to a project's settings and formats them again, just by starting.
+# Undo that, but only if nothing else in the file changed.
+undo_kilo_formatting() {
+  local path
+  # shellcheck disable=SC2016  # $schema is text
+  plain() { tr -d '[:space:]' | sed -E 's/"\$schema":"[^"]*",?//; s/,}/}/g'; }
+  while IFS= read -r -d '' path; do
+    if [[ ! "${path##*/}" =~ ^(kilo|opencode|config)\.jsonc?$ ]] || [ ! -f "$path" ]; then continue; fi
+    [ "$(git show "HEAD:$path" | plain)" = "$(plain < "$path")" ] && git --literal-pathspecs checkout -q HEAD -- "$path"
+  done < <(git diff --name-only -z --no-renames HEAD)
+}
+
+skill_text() { cat "$AGENT_HOME/../skills/create-plan/SKILL.md"; }
+
+# Looks at what the planner changed. Leaves the plan files in PLANS. Fails if it touched anything
+# else; those changes are moved to a git stash, in case they are the owner's.
+#   collect_plans [plan]     with a plan, only that file may change
+collect_plans() {
+  local only=${1:-} entry path other=()
+  PLANS=()
+  undo_kilo_formatting
+  while IFS= read -r -d '' entry; do
+    path=${entry:3}
+    if [[ "$path" =~ ^\.plan/PLAN_[^/]+\.md$ ]] && [ -f "$path" ] && [ ! -L "$path" ] && [ -z "$only" ]; then PLANS+=("$path")
+    elif [ "$path" = "$only" ] && [ -f "$path" ]; then PLANS+=("$path")
+    else other+=("$path"); fi
+  done < <(git status --porcelain -uall --no-renames -z)
+  [ "${#other[@]}" -gt 0 ] || return 0
+  git --literal-pathspecs stash push -q -u -m "agent-plan: not part of the plan" -- "${other[@]}" > /dev/null 2>&1
+  MESSAGE="Files other than the plan were changed, so this answer was not used: ${other[*]:0:10}. The changes are in 'git stash' in $PWD."
+  return 1
+}
+
+# ---- planning chat ----------------------------------------------------------
+
+# Prints "<name> TAB <state> TAB <details>" for each repo that can be planned.
+list_repos() {
+  local path name url line status result detail
+  [ -d "$PROJECTS_ROOT" ] || die "PROJECTS_ROOT is not a folder; set it in config.local.sh"
+  load_registry
+  for path in "$(realpath "$PROJECTS_ROOT")"/*/; do
+    path=${path%/}; name=${path##*/}
+    valid_repo "$path" || continue
+    status=$(plan_get "$name" status); result=idle; detail=""
+    for line in "${REPO_LINES[@]}"; do
+      [ "${line%%|*}" = "$path" ] || continue
+      result=$(get_state "$name" result START); detail=${line#*|}
+    done
+    case "$status" in
+      "") if [ "$result" = DONE ]; then result=idle; detail=""; fi ;;
+      CHATTING) result=$status; detail="" ;;
+      *) result=$status; detail="PR #$(plan_get "$name" pr) $(plan_get "$name" plan)" ;;
+    esac
+    printf '%s\t%s\t%s\n' "$name" "$result" "$detail"
+  done
+}
+
+# A real folder with a clone of one of the owner's GitHub repos.
+valid_repo() {
+  local url
+  [[ "${1##*/}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] && [ -d "$1/.git" ] && [ ! -L "$1" ] || return 1
+  url=$(git -C "$1" config --get remote.origin.url) || return 1
+  shopt -s nocasematch
+  [[ "$url" =~ ^(https://([^/@]*@)?|ssh://git@|git@)github\.com[:/]"$OWNER"/[^/]+$ ]]
+  local rc=$?
+  shopt -u nocasematch
+  return "$rc"
+}
+
+# Folder of a repo name in PROJECTS_ROOT.
+find_repo() {
+  [ -d "$PROJECTS_ROOT" ] || die "PROJECTS_ROOT is not a folder; set it in config.local.sh"
+  local dir
+  dir="$(realpath "$PROJECTS_ROOT")/$1"
+  if [[ "$1" = */* ]] || ! valid_repo "$dir"; then die "no repo named '$1' of $OWNER in $PROJECTS_ROOT"; fi
+  echo "$dir"
+}
+
+read_owner_text() {
+  TEXT=$(head -c 20000)
+  [ -n "${TEXT//[[:space:]]/}" ] || die "the message is empty"
+}
+
+require_planner() {
+  case "$PLANNER" in kilo|claude) ;; *) die "PLANNER must be \"kilo\" or \"claude\"" ;; esac
+  command -v "$PLANNER" > /dev/null || die "$PLANNER not found; add its folder to PATH in config.local.sh"
+}
+
+start_chat() {
+  local name=$1 dir record changes
+  dir=$(find_repo "$name") || exit 1
+  read_owner_text
+  require_planner
+  cd "$dir" || exit 1
+  lock_repo "$name" || die "$name is in use by the loop or another agent-plan; try again later"
+  require_idle "$dir" "$name"
+  git check-ignore -q .plan/PLAN_x.md && die "$name ignores .plan/ in git; remove that rule first"
+  changes=$(other_changes)
+  [ -z "$changes" ] || die "$name has uncommitted files; commit or remove them first:
+$(head -10 <<< "$changes")"
+  require_base ""
+
+  # One chat at a time, also when two are started together.
+  exec 5> "$LOCK_DIR/.chat"
+  flock -w 10 5 || die "another planning chat is being started"
+  for record in "$PLANNING_DIR"/*/; do
+    [ "$(plan_get "$(basename "$record")" status)" = CHATTING ] \
+      && die "a planning chat is already open for $(basename "$record"); finish or cancel it first"
+  done
+  go_to_base "$BASE" || die "could not update $BASE in $dir"
+  plan_drop "$name"
+  plan_set "$name" dir "$dir"
+  plan_set "$name" base "$BASE"
+  plan_set "$name" planner "$PLANNER"
+  plan_set "$name" request "$TEXT"
+  plan_set "$name" status CHATTING
+  exec 5>&-
+  take_turn "$name" "$dir" ""
+}
+
+# Versions of common tools on this machine. The planner has no shell to look for itself.
+installed_tools() {
+  local tool version
+  for tool in node npm pnpm python3 go java php ruby cargo docker psql mysql sqlite3; do
+    command -v "$tool" > /dev/null || continue
+    case "$tool" in go) version=$(timeout 5 go version 2> /dev/null) ;; *) version=$(timeout 5 "$tool" --version 2> /dev/null < /dev/null) ;; esac
+    echo "- $tool: $(head -1 <<< "$version")"
+  done
+}
+
+first_prompt() {
+  local name=$1 kind=existing
+  # New: nothing but the files GitHub can add to an empty repo.
+  git ls-files | grep -qvxE 'README\.md|LICENSE|\.gitignore' || kind=new
+  echo "Follow the create-plan skill below."
+  echo "Mode: chat"
+  echo "Project: $kind"
+  echo "Repo: $name"
+  echo "Base branch: $(plan_get "$name" base)"
+  echo "Date: $(date +%F)"
+  echo "Baseline commit: $(git rev-parse --short HEAD)"
+  if [ "$kind" = new ]; then echo "Tools on the server:"; installed_tools; fi
+  printf '\n<skill>\n%s\n</skill>\n\nThe owner asks:\n%s\n' "$(skill_text)" "$(plan_get "$name" request)"
+}
+
+# One message from the owner and one answer. Prints the text for the owner.
+take_turn() {
+  local name=$1 dir=$2 text=$3 base draft session prompt changes rc=0 path out
+  base=$(plan_get "$name" base)
+  draft=$(plan_get "$name" draft)
+  session=$(plan_get "$name" session)
+  changes=$(other_changes ${draft:+"$draft"})
+  [ -z "$changes" ] || die "$name has other uncommitted files; commit or remove them, then send your message again:
+$(head -10 <<< "$changes")"
+  [ "$(git symbolic-ref -q --short HEAD)" = "$base" ] || die "$name is not on $base any more; switch back, then send your message again"
+  [ "$(plan_get "$name" planner)" = "$PLANNER" ] || session=""
+
+  if [ -n "$session" ]; then
+    prompt="The owner answers:
+$text"
+  else
+    prompt=$(first_prompt "$name")
+    [ -n "$text" ] && prompt+="
+
+The owner adds:
+$text"
+    [ -n "$draft" ] && prompt+="
+
+An earlier draft is in $draft."
+  fi
+
+  ask_planner "$name" "$prompt" "$session" || rc=1
+  if [ -n "$(plan_get "$name" cancelled)" ]; then exit 1; fi     # cancel cleans up
+  if ! collect_plans; then rc=1; fi
+  if [ "${#PLANS[@]}" -gt 1 ]; then       # the planner can't delete, so a new name replaces the old draft
+    local new=()
+    for path in "${PLANS[@]}"; do [ "$path" = "$draft" ] || new+=("$path"); done
+    if [ "${#new[@]}" = 1 ]; then
+      rm -f -- "$draft"; PLANS=("${new[@]}")
+    else
+      rm -f -- "${new[@]}"; PLANS=(${draft:+"$draft"})
+      MESSAGE="The planner wrote several plans, so this answer was not used."; rc=1
+    fi
+  fi
+  draft=${PLANS[0]:-}
+  plan_set "$name" draft "$draft"
+  rm -f "$PLANNING_DIR/$name/turn"
+  if [ "$rc" != 0 ]; then
+    echo "$MESSAGE"
+    echo "The chat is still open. Send your message again to retry, or cancel."
+    exit 1
+  fi
+  plan_set "$name" planner "$PLANNER"
+  plan_set "$name" session "$SESSION"
+  # Keep what was said, in case the session can't be continued.
+  plan_set "$name" request "$(plan_get "$name" request | tail -c 30000)${text:+
+Owner: $text}
+You: $MESSAGE"
+
+  if [ "$STATUS" = ready ] && [ -z "$draft" ]; then
+    echo "$MESSAGE"
+    echo "But no plan was written. Send a message to continue, or cancel."
+    exit 1
+  fi
+  echo "$MESSAGE"
+  [ "$STATUS" = ready ] || return 0
+
+  if out=$(PLAN=$draft; publish_plan "$dir" "$name" "$base" 2>&1); then
+    rm -f "$PLANNING_DIR/$name"/{draft,request}
+    printf '\n%s\n' "$out"
+  else
+    printf '\nThe plan could not be put on GitHub:\n%s\nThe chat is still open. Send a message to try again, or cancel.\n' "$out"
+    exit 1
+  fi
+}
+
+say() {
+  local name=$1 dir
+  [ "$(plan_get "$name" status)" = CHATTING ] || die "no planning chat is open for '$name'"
+  read_owner_text
+  require_planner
+  dir=$(plan_get "$name" dir)
+  cd "$dir" || exit 1
+  lock_repo "$name" || die "$name is in use; try again in a moment"
+  [ "$(plan_get "$name" status)" = CHATTING ] || die "no planning chat is open for '$name'"
+  take_turn "$name" "$dir" "$TEXT"
+}
+
+# ---- new project ------------------------------------------------------------
+
+new_project() {
+  local name=$1 root dir base notes="" full="$OWNER/$1"
+  [[ "$name" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || die "use lowercase letters, numbers and '-', starting with a letter"
+  [ -d "$PROJECTS_ROOT" ] || die "PROJECTS_ROOT is not a folder; set it in config.local.sh"
+  root=$(realpath "$PROJECTS_ROOT"); dir="$root/$name"
+  read_owner_text
+  require_planner
+  if [ -e "$dir" ] || [ -L "$dir" ]; then die "$dir already exists; use /plan for an existing project"; fi
+  gh repo view "$full" --json name > /dev/null 2>&1 \
+    && die "$full already exists on GitHub; clone it to $dir, then use /plan"
+  # A chat that is open elsewhere would stop us after the repo exists, so look first.
+  if grep -qsx CHATTING "$PLANNING_DIR"/*/status; then die "a planning chat is already open; finish or cancel it first"; fi
+
+  gh repo create "$full" --private --add-readme > /dev/null || die "GitHub did not create $full"
+  gh repo clone "$full" "$dir" -- -q || die "$full was created on GitHub, but cloning failed. Run: gh repo clone $full $dir
+Then use /plan $name"
+  base=$(git -C "$dir" symbolic-ref -q --short HEAD)
+  gh api -X PUT "repos/$full/branches/$base/protection" --input - > /dev/null 2>&1 <<'JSON' \
+    || notes=" GitHub did not allow protecting $base (private repos may need a paid plan), so be careful not to push to it."
+{"required_status_checks": null, "enforce_admins": true, "required_pull_request_reviews": {"required_approving_review_count": 0}, "restrictions": null}
+JSON
+  printf 'Created https://github.com/%s in %s.%s\n\n' "$full" "$dir" "$notes"
+  start_chat "$name" <<< "$TEXT"
 }
 
 # ---- check ------------------------------------------------------------------
@@ -215,7 +595,7 @@ $(head -10 <<< "$changes")"
     return 0
   fi
   git fetch -q --prune origin 2> /dev/null || return 0      # GitHub unreachable: try next tick
-  if ! out=$({ git checkout -q "$base" && git merge -q --ff-only "refs/remotes/origin/$base"; } 2>&1); then
+  if ! out=$(go_to_base "$base" 2>&1); then
     report_once "$name" "plan can't start yet" "Could not update $base in $dir:
 $(tail -5 <<< "$out")"
     return 0
@@ -228,6 +608,103 @@ To register it yourself, run: agent-plan cancel $dir"
   plan_drop "$name"
   log "$name: registered $plan after its PR was merged"
   notify "$name: plan approved" "$plan is merged. The loop now starts phase 1."
+}
+
+# Changes an open plan after the owner's comments. Failures are tried again, up to MAX_FAILS times.
+revise_plan() {
+  local name=$1 dir=$2 plan=$3 base=$4 pr=$5 feedback handled ref changes tries=1 ok=0 state body session="" before
+  feedback=$(pr_feedback "$pr" 2> /dev/null) || return 0           # GitHub unreachable: try next tick
+  [ "$(jq '.items | length' <<< "$feedback")" -gt 0 ] || return 0
+  handled=$(jq -r .handled_line <<< "$feedback")
+  ref=$(plan_branch "$plan")
+
+  # A run that was killed leaves its own edits of the plan behind, on the plan branch.
+  if [ -n "$(plan_get "$name" revising)" ] && [ "$(git symbolic-ref -q --short HEAD)" = "$ref" ]; then
+    git checkout -q -f HEAD -- "$plan" 2> /dev/null
+  fi
+  changes=$(other_changes)
+  if [ -n "$changes" ]; then
+    report_once "$name" "plan can't be revised yet" "Commit or remove these files in $dir first:
+$(head -10 <<< "$changes")"
+    return 0
+  fi
+  git fetch -q --prune origin 2> /dev/null || return 0
+
+  [ "$handled" = "$(plan_get "$name" feedback)" ] && tries=$(( $(plan_get "$name" tries) + 1 ))
+  if [ "$tries" -gt "$MAX_FAILS" ]; then
+    report_once "$name" "plan could not be revised" "The comments on PR #$pr are still open after $MAX_FAILS tries. Add a comment to try again, or edit the plan on the branch $ref. Log: $LOG_DIR"
+    return 0
+  fi
+  plan_set "$name" feedback "$handled"
+  plan_set "$name" tries "$tries"
+
+  if [ -z "$(plan_get "$name" revising)" ] && git rev-parse -q --verify "refs/heads/$ref" > /dev/null \
+      && ! git merge-base --is-ancestor "refs/heads/$ref" "refs/remotes/origin/$ref"; then
+    report_once "$name" "plan can't be revised yet" "The branch $ref in $dir has commits that are not on GitHub. Push or remove them."
+    return 0
+  fi
+  if ! git checkout -q --no-track -B "$ref" "refs/remotes/origin/$ref" 2>> "$LOG_DIR/tick.log" || [ ! -f "$plan" ]; then
+    go_to_base "$base"
+    report_once "$name" "plan can't be revised" "$plan was not found on the branch $ref."
+    return 0
+  fi
+  before=$(git rev-parse HEAD)
+  plan_set "$name" revising 1
+  [ "$(plan_get "$name" planner)" = "$PLANNER" ] && session=$(plan_get "$name" session)
+  local prompt
+  prompt="Follow the create-plan skill below.
+Mode: revise
+Plan file: $plan
+Date: $(date +%F)
+
+<skill>
+$(skill_text)
+</skill>
+
+The owner's comments on the plan, as JSON. Lines are line numbers in the plan file:
+$(jq '[.items[] | {type, path, line, body}]' <<< "$feedback")"
+
+  log "$name: revising $plan for PR #$pr"
+  if ask_planner "$name" "$prompt" "$session" && [ "$STATUS" = ready ]; then ok=1; fi
+  collect_plans "$plan" || ok=0
+  # Only a session that answered is worth continuing; a broken one starts again without it.
+  if [ -n "$STATUS" ]; then plan_set "$name" session "$SESSION"; plan_set "$name" planner "$PLANNER"
+  else rm -f "$PLANNING_DIR/$name/session"; fi
+
+  if [ "$ok" = 1 ]; then
+    state=$(gh pr view "$pr" --json state --jq .state 2> /dev/null) || ok=0
+    if [ "$ok" = 1 ] && [ "$state" != OPEN ]; then
+      ok=0
+      notify "$name: plan comments not handled" "PR #$pr was ${state,,} while the plan was being revised. These comments are not in the plan:
+$(jq -r '.items[] | "- " + (.body | .[0:200])' <<< "$feedback")"
+    fi
+  fi
+  if [ "$ok" = 1 ] && ! git diff --quiet HEAD -- "$plan"; then
+    { git add -- "$plan" && git commit -q -m "plan: address review" && git push -q origin "refs/heads/$ref:refs/heads/$ref"; } \
+      2>> "$LOG_DIR/tick.log" || ok=0
+  fi
+  if [ "$ok" = 1 ]; then
+    body=$(mktemp)
+    printf 'addressed:\n%s\n\n%s\n' "${MESSAGE//<!--/}" "$handled" > "$body"
+    if gh pr comment "$pr" --body-file "$body" > /dev/null 2>> "$LOG_DIR/tick.log"; then
+      rm -f "$PLANNING_DIR/$name"/{feedback,tries,reported}
+      notify "$name: plan revised" "$MESSAGE
+PR: $(gh pr view "$pr" --json url --jq .url 2> /dev/null || echo "#$pr")"
+    fi
+    # The description lists the open decisions, so keep it in step with the plan.
+    plan_pr_body "$plan" > "$body"
+    gh api -X PATCH "repos/{owner}/{repo}/pulls/$pr" -F "body=@$body" > /dev/null 2>> "$LOG_DIR/tick.log" \
+      || log "$name: could not update the description of PR #$pr"
+    rm -f "$body"
+  else
+    log "$name: plan not revised (try $tries): ${MESSAGE//$'\n'/ }"
+    git reset -q --hard "$before"          # only the planner's edits; anything else is in the stash
+  fi
+
+  if go_to_base "$base" 2>> "$LOG_DIR/tick.log"; then
+    git branch -q -D "$ref"
+    rm -f "$PLANNING_DIR/$name"/{revising,turn}
+  fi
 }
 
 check_record() {
@@ -252,7 +729,7 @@ check_record() {
         log "$name: plan PR #$pr closed without merge"
         notify "$name: plan dropped" "PR #$pr was closed without merging, so $plan will not start."
         return 0 ;;
-      *) return 0 ;;
+      *) revise_plan "$name" "$dir" "$plan" "$base" "$pr"; return 0 ;;
     esac
   fi
   if [ "$(plan_get "$name" status)" = MERGED ]; then start_merged_plan "$name" "$dir" "$plan" "$base"; fi
@@ -274,15 +751,54 @@ check() {
 # ---- cancel -----------------------------------------------------------------
 
 cancel() {
-  local dir name pr
-  dir=$(repo_root "${1:-.}") || exit 1
-  name=$(repo_key "$dir")
-  lock_repo "$name" || die "this folder is in use; try again later"
-  [ "$(plan_get "$name" dir)" = "$dir" ] || die "no plan PR is recorded for $dir"
-  pr=$(plan_get "$name" pr)
+  local arg=${1:-.} dir name pr pid draft
+  # A plain name with a record needs no folder, so this also works from the bot.
+  if [[ "$arg" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] && [ -n "$(plan_get "$arg" status)" ]; then
+    name=$arg; dir=$(plan_get "$name" dir)
+  else
+    dir=$(repo_root "$arg") || exit 1
+    name=$(repo_key "$dir")
+  fi
+  [ "$(plan_get "$name" dir)" = "$dir" ] || die "no planning chat or plan PR is recorded for $name"
+
+  if [ "$(plan_get "$name" status)" != CHATTING ]; then
+    lock_repo "$name" || die "$name is in use; try again later"
+    pr=$(plan_get "$name" pr)
+    plan_drop "$name"
+    echo "cancelled: $name. Merging PR #$pr no longer starts the plan; close it on GitHub if you don't need it."
+    return 0
+  fi
+
+  plan_set "$name" cancelled 1
+  pid=$(plan_get "$name" turn)
+  if [[ "$pid" =~ ^[0-9]+$ ]] && tr '\0' ' ' < "/proc/$pid/cmdline" 2> /dev/null | grep -qE '^(env|timeout) '; then
+    kill "$pid" 2> /dev/null
+  fi
+  exec 8> "$LOCK_DIR/$name"
+  if ! flock -w 30 8; then
+    rm -f "$PLANNING_DIR/$name/cancelled"
+    die "$name is still in use; try again in a moment"
+  fi
+  # The plan may have been published just before the cancel.
+  if [ "$(plan_get "$name" status)" = PR_OPEN ]; then
+    rm -f "$PLANNING_DIR/$name/cancelled"
+    die "the plan was just put on GitHub as PR #$(plan_get "$name" pr); close that pull request to drop it"
+  fi
+  if cd "$dir"; then
+    draft=$(plan_get "$name" draft)
+    if [ -n "$draft" ]; then rm -f -- "$draft"; fi
+    # A turn that was stopped has not recorded its draft. New plan files are its own: the turn starts only without others.
+    if [ -n "$(plan_get "$name" turn)" ]; then
+      while IFS= read -r -d '' draft; do rm -f -- "$draft"; done \
+        < <(git ls-files -z --others --exclude-standard -- ':(glob).plan/PLAN_*.md')
+    fi
+    rmdir .plan 2> /dev/null
+  fi
   plan_drop "$name"
-  echo "cancelled: $dir. Merging PR #$pr no longer starts the plan; close it on GitHub if you don't need it."
+  echo "Cancelled planning for $name. Nothing was put on GitHub."
 }
+
+one_arg() { [ $# = 1 ] || usage; }
 
 case "${1:-}" in
   publish)
@@ -290,6 +806,10 @@ case "${1:-}" in
     if [ $# -lt 1 ] || [ $# -gt 3 ]; then usage; fi
     publish "$@" ;;
   cancel) shift; cancel "$@" ;;
+  repos) list_repos ;;
+  start) shift; one_arg "$@"; start_chat "$1" ;;
+  say) shift; one_arg "$@"; say "$1" ;;
+  new) shift; one_arg "$@"; new_project "$1" ;;
   check) check ;;
   *) usage ;;
 esac

@@ -24,7 +24,7 @@ These steps are for Ubuntu or Debian. Run them as the user that will run the loo
 
 ```bash
 sudo apt update
-sudo apt install -y git gh jq curl cron
+sudo apt install -y git gh jq curl cron python3
 git config --global user.name "Your Name"
 git config --global user.email "you@example.com"
 gh auth login
@@ -153,6 +153,8 @@ The kit can send you a Telegram message when a pull request is ready, when your 
 agent-notify "hello from agent-kit"
 ```
 
+To plan from Telegram too, see [Plan from Telegram](#plan-from-telegram) after your first plan works.
+
 ### 6. Start the loop
 
 ```bash
@@ -193,7 +195,7 @@ Try it on a small test repo first.
    agent-plan publish .plan/PLAN_<name>.md
    ```
 
-   **Merge it** to start phase 1. Before that, you can edit the plan file on the pull request's branch, or close the pull request to drop the plan. Then continue with step 5.
+   **Merge it** to start phase 1, or **comment** on it to have the plan changed, just like on the pull request of a phase. The loop looks every 5 minutes. You can also edit the plan file on the branch, or close the pull request to drop the plan. Then continue with step 5.
 
    <details>
    <summary>Or push the plan and register it yourself</summary>
@@ -224,13 +226,73 @@ Try it on a small test repo first.
 
 After the last phase, the agent opens one more pull request that marks the plan as complete.
 
+## Plan from Telegram
+
+Optional. You describe the work in Telegram, answer a few questions, and get a pull request with the plan. Merging it starts phase 1. Planning in the terminal keeps working.
+
+> **Before you start**
+>
+> - Whoever controls your Telegram account can start work on this machine. Turn on two-step verification in Telegram.
+> - Never send passwords or tokens in the chat.
+> - `PROJECTS_ROOT` must hold only folders for the loop, because it deletes uncommitted work in them. Keep your own working copies elsewhere.
+> - `PROJECTS_ROOT` limits where the kit looks for and creates projects. It is not a sandbox: the agent that builds still runs without permission checks. The agent that plans can only read the repo and write in `.plan/`.
+
+1. Finish [step 5](#5-set-up-messages-optional) of the setup. `TELEGRAM_CHAT_ID` must be your private chat with the bot, not a group.
+
+2. Add these to `config.local.sh`:
+
+   | Setting         | Value                                                                                      |
+   | --------------- | ------------------------------------------------------------------------------------------ |
+   | `PROJECTS_ROOT` | The folder with your project folders, e.g. `"$HOME/apps"`                                  |
+   | `PLAN_MODEL`    | The model that writes plans. Every phase depends on the plan, so use a good one            |
+   | `PLANNER`       | Only if another agent than `AGENT` should plan: `kilo` or `claude`                         |
+
+   For Kilo, `PLAN_MODEL` is a name from `kilo models`, for example `"openrouter/anthropic/claude-sonnet-5.6"`, which uses paid credits. Without it, Kilo uses the first of `MODELS`. Claude Code uses `opus`.
+
+   **Check:** this prints that the settings are fine.
+
+   ```bash
+   agent-bot --check
+   ```
+
+3. Start the bot, and keep it running after you log out and after a restart:
+
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cp ~/agent-kit/tools/telegram-bot.service ~/.config/systemd/user/agent-bot.service
+   systemctl --user daemon-reload
+   systemctl --user enable --now agent-bot
+   sudo loginctl enable-linger "$USER"
+   ```
+
+   **Check:** send `/status` to your bot. It answers with your repos.
+
+| Message                         | What it does                                                         |
+| ------------------------------- | -------------------------------------------------------------------- |
+| `/plan <repo> <what you want>`  | Plan in that repo                                                    |
+| `/plan <what you want>`         | The same, and you choose the repo with a button                      |
+| `/new <name> <what you want>`   | Create a private GitHub repo and its folder, then plan it            |
+| any other text                  | An answer in the open planning chat                                  |
+| `/status`                       | Show what every repo is doing                                        |
+| `/reset <repo>`                 | Try again after `BLOCKED` or `PAUSED`                                |
+| `/cancel`                       | End the planning chat                                                |
+
+One planning chat can be open at a time, and only for a repo without unfinished work. The bot ignores everyone but you.
+
+`/new` asks you to confirm first. Then it protects the main branch if GitHub allows it, so changes need a pull request, also yours. Private repos may need a paid GitHub plan for that; the bot tells you if it did not work. `gh auth status` must list the `repo` scope. Secrets, databases and missing tools such as Node.js are still yours to set up on the machine.
+
+To read the log, run `journalctl --user -u agent-bot -f`. The answers of the planner are in `~/agent-kit/tools/logs`.
+
+While the bot runs, it receives your messages, so the `getUpdates` page from step 5 stays empty. Use a bot token for one machine only.
+
 ## Day to day
 
 | Command                                                          | What it does                                    |
 | ---------------------------------------------------------------- | ----------------------------------------------- |
 | `agent-status`                                                   | Show every repo and what it is waiting for      |
 | `agent-plan publish <plan> [folder] [base-branch]`               | Open a pull request with the plan; merging it starts the plan |
-| `agent-plan cancel [folder]`                                     | Forget the plan PR, so merging it starts nothing |
+| `agent-plan cancel [folder]`                                     | End the planning chat, or forget the plan PR so merging it starts nothing |
+| `agent-plan repos`                                               | Show the repos the bot can plan for             |
 | `agent-register <plan> [folder] [base-branch]`                   | Add a repo, or give it a new plan               |
 | `agent-register --reset [folder]`                                | Start again after `BLOCKED`, `PAUSED` or `DONE` |
 | `agent-register --remove [folder]`                               | Stop working on a repo                          |
@@ -248,7 +310,7 @@ After the last phase, the agent opens one more pull request that marks the plan 
 | `BLOCKED`      | The agent needs you           | Fix the cause, then use `--reset`          |
 | `DONE`         | The plan is complete          | Merge the last pull request                |
 
-While a plan PR is open, `agent-status` shows it as `PR_OPEN` in a second table, and the loop leaves that repo alone. `MERGED` there means the plan is approved but can't start yet. You get one message with the reason, for example an earlier plan that is still running.
+While a planning chat or plan PR is open, `agent-status` shows it as `CHATTING` or `PR_OPEN` in a second table, and the loop leaves that repo alone. `MERGED` there means the plan is approved but can't start yet. You get one message with the reason, for example an earlier plan that is still running.
 
 To work on a pull request that is not part of a plan, open the agent in that repo and say `resolve pr 42`.
 
@@ -259,6 +321,14 @@ cd ~/agent-kit
 git pull
 ```
 
+If you plan from Telegram, also update and restart the bot:
+
+```bash
+cp ~/agent-kit/tools/telegram-bot.service ~/.config/systemd/user/agent-bot.service
+systemctl --user daemon-reload
+systemctl --user restart agent-bot
+```
+
 Scripts and skills update together. Compare `tools/config.local.example.sh` with your `config.local.sh` for new settings.
 
 ## Uninstall
@@ -267,6 +337,13 @@ Scripts and skills update together. Compare `tools/config.local.example.sh` with
 crontab -l | grep -v agent-tick.sh | crontab -
 rm ~/.kilo/skills/agent-kit      # Kilo
 rm ~/.claude/skills/agent-kit    # Claude Code
+```
+
+If you plan from Telegram, also remove the bot:
+
+```bash
+systemctl --user disable --now agent-bot
+rm ~/.config/systemd/user/agent-bot.service
 ```
 
 Run only the `rm` line for your agent, and remove `$HOME/agent-kit/tools:` from the `PATH` line in `~/.bashrc`. Your settings, logs and repo list stay in `~/agent-kit/tools` until you delete `~/agent-kit`.
@@ -280,7 +357,7 @@ tests/run.sh
 shellcheck -x -P tools:tests tools/*.sh tools/agent-* tests/*.sh
 ```
 
-The tests need `python3`. `shellcheck` is optional: `sudo apt install shellcheck`.
+`shellcheck` is optional: `sudo apt install shellcheck`.
 
 ## Troubleshooting
 
@@ -294,5 +371,7 @@ The tests need `python3`. `shellcheck` is optional: `sudo apt install shellcheck
 | `gh` works by hand, but cron is not logged in | The login is in your desktop keyring. Run `gh auth login --insecure-storage`, which saves it in a file in your home folder            |
 | `plan is not on origin/...`                   | Push or merge the plan to the main branch first                                                                                       |
 | A merged plan does not start                  | Only plans opened with `agent-plan publish` start by themselves. See if `agent-status` shows `MERGED`, then read `tick.log`            |
+| The bot does not answer                       | Run `systemctl --user status agent-bot` and `agent-bot --check`. `409` in the log: the same token is used somewhere else               |
+| A message says changes are in `git stash`     | Files other than the plan changed during planning. Look at them with `git stash show -p -u`; remove them with `git stash drop`         |
 | Cooldown after every run                      | No model gave a result. Read the newest file in `~/agent-kit/tools/logs`, and check your `MODELS` names                               |
 | A comment is ignored                          | Only comments by `OWNER` count, and text on an approval does not                                                                      |

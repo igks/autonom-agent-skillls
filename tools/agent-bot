@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# ~/agent-kit/tools/agent-bot — plan from Telegram. Runs until it is stopped; see "Plan from Telegram" in the README.
+#
+#   agent-bot            listen for the owner's messages
+#   agent-bot --check    only check the settings
+set -uo pipefail
+
+AGENT_HOME="${AGENT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+# shellcheck source=lib.sh
+source "$AGENT_HOME/lib.sh"
+
+# 78: the service does not restart until the settings are fixed.
+die() { echo "$*" >&2; exit 78; }
+
+[ -n "$TELEGRAM_BOT_TOKEN" ] || die "TELEGRAM_BOT_TOKEN is not set in config.local.sh"
+[[ "$TELEGRAM_CHAT_ID" =~ ^[1-9][0-9]*$ ]] || die "TELEGRAM_CHAT_ID must be your private chat with the bot, a number without '-'; a group can't plan"
+[ -d "$PROJECTS_ROOT" ] || die "PROJECTS_ROOT is not a folder; set it in config.local.sh"
+case "$PLANNER" in kilo|claude) ;; *) die "PLANNER must be \"kilo\" or \"claude\"" ;; esac
+for tool in "$PLANNER" python3 gh jq; do
+  command -v "$tool" > /dev/null || die "$tool not found; install it or add its folder to PATH in config.local.sh"
+done
+[ "${1:-}" = --check ] && { echo "settings are fine: $PLANNER plans with $PLAN_MODEL in $PROJECTS_ROOT"; exit 0; }
+
+exec 4> "$LOCK_DIR/.bot"
+flock -n 4 || { echo "agent-bot is already running" >&2; exit 1; }
+
+# The token goes through a pipe, to stay out of the environment and the process list.
+token=$TELEGRAM_BOT_TOKEN
+unset TELEGRAM_BOT_TOKEN
+export AGENT_HOME PROJECTS_ROOT TELEGRAM_BASE_URL BOT_OWNER_ID="$TELEGRAM_CHAT_ID" BOT_GITHUB_OWNER="$OWNER"
+exec python3 -I "$AGENT_HOME/telegram-bot.py" 3< <(printf '%s' "$token")

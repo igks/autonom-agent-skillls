@@ -38,6 +38,8 @@ unlock_repo() { exec 8>&-; }
 # above, so that agent-register --reset and --remove don't delete it.
 #   status  CHATTING, PR_OPEN (the loop leaves the repo alone) or MERGED (waiting to be registered)
 #   plan, base, dir, pr, reported
+#   chat: planner, session, request, draft, turn (set while the planner works), cancelled
+#   review: feedback, tries, revising (set while the planner works)
 plan_get() { cat "$PLANNING_DIR/$1/$2" 2> /dev/null; }
 plan_set() { mkdir -p "$PLANNING_DIR/$1" && printf '%s\n' "$3" > "$PLANNING_DIR/$1/$2"; }
 plan_drop() { rm -rf "${PLANNING_DIR:?}/${1:?}"; }
