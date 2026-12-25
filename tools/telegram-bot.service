@@ -1,0 +1,11 @@
+[Unit]
+Description=agent-kit: plan from Telegram
+
+[Service]
+ExecStart=%h/agent-kit/tools/agent-bot
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target

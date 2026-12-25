@@ -41,6 +41,16 @@ TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
 TELEGRAM_BASE_URL="https://api.telegram.org"
 
+# Optional: planning with agent-plan and the Telegram bot.
+# Folder that holds the project folders, e.g. "$HOME/apps". The bot only uses repos directly inside it.
+PROJECTS_ROOT=""
+# "kilo" or "claude". Empty means the same as AGENT.
+PLANNER=""
+# Model for planning. Empty means the defaults at the end of this file.
+PLAN_MODEL=""
+# Max time for one answer from the planner.
+PLAN_TIMEOUT="15m"
+
 # Called by the loop: $1 = title, $2 = body. Sent as one message. Never stops the loop.
 notify() {
   "$AGENT_HOME/agent-notify" "$1
@@ -67,3 +77,11 @@ case "$AGENT" in
     [ "${#MODELS[@]}" -gt 0 ] || MODELS=("sonnet")
     ;;
 esac
+
+# Defaults for planning. Kilo never gets a paid model that you did not choose.
+[ -n "$PLANNER" ] || PLANNER=$AGENT
+if [ -z "$PLAN_MODEL" ]; then
+  if [ "$PLANNER" = claude ]; then PLAN_MODEL="opus"
+  elif [ "$AGENT" = kilo ]; then PLAN_MODEL=${MODELS[0]}
+  else PLAN_MODEL="openrouter/openrouter/free"; fi
+fi
