@@ -40,6 +40,12 @@ check_plan_pushed() {
   return 1
 }
 
+# The owner and the loop may both change the registry.
+lock_registry() {
+  exec 7> "$LOCK_DIR/.registry"
+  flock -w 10 7 || { echo "the repo list is in use; try again" >&2; exit 1; }
+}
+
 remove_line() {
   local dir=$1 tmp
   touch "$REGISTRY"
@@ -50,6 +56,7 @@ remove_line() {
 case "$1" in
   --remove)
     dir=$(repo_root "${2:-.}")
+    lock_registry
     remove_line "$dir"
     clear_state "$(repo_key "$dir")"
     echo "removed: $dir"
@@ -72,6 +79,7 @@ case "$1" in
     command -v "$AGENT" >/dev/null || { echo "warning: $AGENT not found; add its folder to PATH in config.local.sh" >&2; }
 
     name=$(repo_key "$dir")
+    lock_registry
     touch "$REGISTRY"
     others=$(awk -F'|' -v d="$dir" '$1 != d {print $1}' "$REGISTRY" 2>/dev/null | xargs -r -n1 basename)
     if grep -qx "$name" <<< "$others"; then

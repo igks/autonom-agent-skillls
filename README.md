@@ -3,7 +3,7 @@
 Skills and a small cron loop that let a coding agent work through a written plan, one pull request at a time. You stay in control by reviewing and merging.
 
 1. `create-plan` writes a plan with phases and tasks.
-2. You put the plan on GitHub and register the repo.
+2. You put the plan on GitHub: with `agent-plan publish`, or by pushing it and registering the repo.
 3. Every 5 minutes the loop checks GitHub. When there is work, it starts the agent.
 4. The agent does one phase: tests first, one commit per task, then one pull request.
 5. You **merge** to approve and start the next phase, or **comment** to ask for changes.
@@ -187,27 +187,37 @@ Try it on a small test repo first.
 
 3. Read `.plan/PLAN_<name>.md` and settle the open decisions. The agent follows this file closely, so this is where your review matters most.
 
-4. Put the plan on the main branch. If the branch is protected, use a pull request.
+4. Open a pull request with the plan:
+
+   ```bash
+   agent-plan publish .plan/PLAN_<name>.md
+   ```
+
+   **Merge it** to start phase 1. Before that, you can edit the plan file on the pull request's branch, or close the pull request to drop the plan. Then continue with step 5.
+
+   <details>
+   <summary>Or push the plan and register it yourself</summary>
+
+   Use this if the plan is already on the main branch, or if you don't want a pull request for it. Merging your own pull request does not start the plan; only `agent-plan publish` and `agent-register` do.
 
    ```bash
    git add .plan
    git commit -m "plan: rate limiting"
    git push
-   ```
-
-5. Register it:
-
-   ```bash
    agent-register .plan/PLAN_<name>.md
    ```
 
-6. Wait for the next tick, or start one now. It returns when the agent has finished, which can take a long time.
+   If the branch is protected, get the plan onto it with your own pull request before you register.
+
+   </details>
+
+5. Wait for the next tick, or start one now. It returns when the agent has finished, which can take a long time.
 
    ```bash
    agent-tick.sh
    ```
 
-7. Review the pull request:
+6. Review the pull request of the phase:
    - **Merge it** to approve the phase and start the next one.
    - **Comment** to ask for changes, in the conversation, on a line, or in a review. Say which file you mean when you comment in the conversation.
    - Closing it without merging blocks the repo.
@@ -219,6 +229,8 @@ After the last phase, the agent opens one more pull request that marks the plan 
 | Command                                                          | What it does                                    |
 | ---------------------------------------------------------------- | ----------------------------------------------- |
 | `agent-status`                                                   | Show every repo and what it is waiting for      |
+| `agent-plan publish <plan> [folder] [base-branch]`               | Open a pull request with the plan; merging it starts the plan |
+| `agent-plan cancel [folder]`                                     | Forget the plan PR, so merging it starts nothing |
 | `agent-register <plan> [folder] [base-branch]`                   | Add a repo, or give it a new plan               |
 | `agent-register --reset [folder]`                                | Start again after `BLOCKED`, `PAUSED` or `DONE` |
 | `agent-register --remove [folder]`                               | Stop working on a repo                          |
@@ -235,6 +247,8 @@ After the last phase, the agent opens one more pull request that marks the plan 
 | `PAUSED`       | Several runs failed in a row  | Read the log; it tries again after 6 hours |
 | `BLOCKED`      | The agent needs you           | Fix the cause, then use `--reset`          |
 | `DONE`         | The plan is complete          | Merge the last pull request                |
+
+While a plan PR is open, `agent-status` shows it as `PR_OPEN` in a second table, and the loop leaves that repo alone. `MERGED` there means the plan is approved but can't start yet. You get one message with the reason, for example an earlier plan that is still running.
 
 To work on a pull request that is not part of a plan, open the agent in that repo and say `resolve pr 42`.
 
@@ -279,5 +293,6 @@ The tests need `python3`. `shellcheck` is optional: `sudo apt install shellcheck
 | `could not clean or fetch the repo`           | GitHub can't be reached or the login expired. Run `gh auth status`, then `git fetch` in the repo                                      |
 | `gh` works by hand, but cron is not logged in | The login is in your desktop keyring. Run `gh auth login --insecure-storage`, which saves it in a file in your home folder            |
 | `plan is not on origin/...`                   | Push or merge the plan to the main branch first                                                                                       |
+| A merged plan does not start                  | Only plans opened with `agent-plan publish` start by themselves. See if `agent-status` shows `MERGED`, then read `tick.log`            |
 | Cooldown after every run                      | No model gave a result. Read the newest file in `~/agent-kit/tools/logs`, and check your `MODELS` names                               |
 | A comment is ignored                          | Only comments by `OWNER` count, and text on an approval does not                                                                      |

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ~/agent-kit/tools/lib.sh — shared functions for agent-tick, agent-register, agent-status, agent-feedback.
+# ~/agent-kit/tools/lib.sh — shared functions for agent-tick, agent-register, agent-plan, agent-status, agent-feedback.
 
 AGENT_HOME="${AGENT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 # shellcheck source=config.sh
@@ -18,7 +18,9 @@ REGISTRY="$AGENT_HOME/repos.txt"     # lines: /abs/repo/path|path/to/plan.md
 STATE_DIR="$AGENT_HOME/state"
 LOG_DIR="$AGENT_HOME/logs"
 COOLDOWN_FILE="$STATE_DIR/cooldown-until"
-mkdir -p "$STATE_DIR" "$LOG_DIR"
+PLANNING_DIR="$STATE_DIR/planning"   # one folder per repo with a planning record
+LOCK_DIR="$STATE_DIR/locks"          # lock files are never deleted, or two processes could hold "the same" lock
+mkdir -p "$STATE_DIR" "$LOG_DIR" "$LOCK_DIR"
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG_DIR/tick.log"; }
 
@@ -27,6 +29,18 @@ repo_key() { basename "$1"; }
 get_state() { local f="$STATE_DIR/$1.$2"; if [ -f "$f" ]; then cat "$f"; else echo "${3:-}"; fi; }
 set_state() { echo "$3" > "$STATE_DIR/$1.$2"; }
 clear_state() { rm -f "$STATE_DIR/$1".*; }
+
+# One process at a time may use a repo's folder. Fails if it is taken. Ends with the process or unlock_repo.
+lock_repo() { exec 8> "$LOCK_DIR/$1" && flock -n 8; }
+unlock_repo() { exec 8>&-; }
+
+# Planning record of a repo: a plan that is being written or reviewed. Separate from the state
+# above, so that agent-register --reset and --remove don't delete it.
+#   status  CHATTING, PR_OPEN (the loop leaves the repo alone) or MERGED (waiting to be registered)
+#   plan, base, dir, pr, reported
+plan_get() { cat "$PLANNING_DIR/$1/$2" 2> /dev/null; }
+plan_set() { mkdir -p "$PLANNING_DIR/$1" && printf '%s\n' "$3" > "$PLANNING_DIR/$1/$2"; }
+plan_drop() { rm -rf "${PLANNING_DIR:?}/${1:?}"; }
 
 in_cooldown() {
   [ -f "$COOLDOWN_FILE" ] && [ "$(date +%s)" -lt "$(cat "$COOLDOWN_FILE")" ]
@@ -230,13 +244,27 @@ Fix the cause, clear [!] in the plan if set, then run: agent-register --reset $(
 }
 
 process_repo() {
-  local dir=$1 plan=$2 name last
+  local dir=$1 plan=$2 name rc=0
   name=$(repo_key "$dir")
 
   if [ ! -d "$dir/.git" ]; then
     log "$name: folder missing ($dir), skipped"
     return 0
   fi
+  if ! lock_repo "$name"; then
+    log "$name: folder is in use, skipped until next tick"
+    return 0
+  fi
+  case "$(plan_get "$name" status)" in
+    CHATTING|PR_OPEN) ;;                  # a plan is being written or reviewed here
+    *) process_locked_repo "$dir" "$plan" "$name" || rc=$? ;;
+  esac
+  unlock_repo
+  return "$rc"
+}
+
+process_locked_repo() {
+  local dir=$1 plan=$2 name=$3 last
   cd "$dir" || return 0
 
   last=$(get_state "$name" result START)

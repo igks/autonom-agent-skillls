@@ -63,6 +63,17 @@ case "\$*" in
   "api user"*)           echo owner ;;
   "pr list"*)            while [ \$# -gt 0 ]; do [ "\$1" = --jq ] && filter=\$2; shift; done
                          jq -r "\$filter" "$T/api/prs" ;;
+  "pr view"*)            [ -e "$T/api/down" ] && exit 1
+                         jq -er --argjson n "\$3" '.[] | select(.number == \$n) | .state' "$T/api/prs" ;;
+  "pr create"*)          [ -e "$T/api/no-create" ] && { echo "create failed" >&2; exit 1; }
+                         while [ \$# -gt 0 ]; do
+                           case "\$1" in --title) title=\$2 ;; --head) head=\$2 ;; --base) base=\$2 ;; --body-file) cp "\$2" "$T/api/body" ;; esac
+                           shift
+                         done
+                         jq --arg t "\$title" --arg h "\$head" --arg b "\$base" '. + [{number: (length + 1), state: "OPEN",
+                           title: \$t, headRefName: \$h, baseRefName: \$b, createdAt: "2026-02-01", isCrossRepository: false}]' \
+                           "$T/api/prs" > "$T/api/prs.new" && mv "$T/api/prs.new" "$T/api/prs"
+                         echo "https://github.com/owner/app/pull/\$(jq length "$T/api/prs")" ;;
   *"/issues/"*)          cat "$T/api/conversation" ;;
   *"/pulls/"*/comments)  cat "$T/api/inline" ;;
   *"/pulls/"*/reviews)   cat "$T/api/reviews" ;;

@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# ~/agent-kit/tools/agent-plan — put a plan on GitHub as a pull request that starts it when merged.
+#
+#   agent-plan publish <plan-file> [repo-dir] [base-branch]
+#                                      open a pull request with only the plan
+#   agent-plan cancel [repo-dir]       forget the plan PR, so merging it starts nothing
+#   agent-plan check                   used by the loop: start plans whose PR is merged
+#
+# repo-dir defaults to the current folder, base-branch to the GitHub default branch.
+set -uo pipefail
+
+AGENT_HOME="${AGENT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+# shellcheck source=lib.sh
+source "$AGENT_HOME/lib.sh"
+
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+die() { echo "$*" >&2; exit 1; }
+
+repo_root() { (cd "${1:-.}" && git rev-parse --show-toplevel); }
+
+# Uncommitted and untracked files, without the ones given as arguments.
+other_changes() {
+  local file exclude=()
+  for file in "$@"; do exclude+=(":(exclude,literal)$file"); done
+  git status --porcelain -uall -- . "${exclude[@]}"
+}
+
+# ---- publish ----------------------------------------------------------------
+
+plan_title() {
+  local title
+  title=$(grep -m1 '^# ' "$1" | sed -E 's/^# +//; s/^[Pp]lan: *//')
+  echo "${title:-$2}"
+}
+
+plan_pr_body() {
+  local plan=$1 goal phases decisions
+  goal=$(sed -n 's/^\*\*Goal:\*\* *//p' "$plan" | head -1)
+  phases=$(sed -nE 's/^## +[0-9]+\. +Phase +([0-9]+) *[^[:alnum:]]* *(.*)$/- Phase \1: \2/p' "$plan")
+  decisions=$(awk -F'|' '
+    /^## / { on = /Decision log/ }
+    on && NF >= 6 && $(NF-1) ~ /^ *OPEN *$/ {
+      id = $2; what = $3; value = $4
+      for (i = 5; i <= NF - 2; i++) value = value "|" $i
+      gsub(/^ +| +$/, "", id); gsub(/^ +| +$/, "", what); gsub(/^ +| +$/, "", value)
+      print "- " id " " what ": " value
+    }' "$plan")
+  printf 'Plan: %s\n\n' "\`$plan\`"
+  [ -n "$goal" ] && printf '**Goal:** %s\n\n' "$goal"
+  [ -n "$phases" ] && printf '**Phases**\n\n%s\n\n' "$phases"
+  [ -n "$decisions" ] && printf '**Open decisions and their defaults**\n\n%s\n\n' "$decisions"
+  cat <<'BODY'
+**What to do**
+
+- **Merge** to approve the plan, accept the defaults above and start phase 1.
+- **Edit** the plan file on this branch to change it.
+- **Close** this pull request to drop the plan.
+BODY
+}
+
+# Used by the exit trap, which can't see local variables: the plan, a copy of it, the branch
+# that publish is working on, and where the folder was before.
+PLAN="" SAVED="" BRANCH="" START=""
+
+# Puts the folder back as it was before publish touched it. Runs on every early exit.
+undo_publish() {
+  [ -n "$SAVED" ] || return 0
+  if [ -n "$BRANCH" ]; then
+    if git checkout -q -f "$START" && mkdir -p "$(dirname "$PLAN")" && cp "$SAVED" "$PLAN"; then
+      git branch -q -D "$BRANCH" 2> /dev/null
+      echo "the plan is still in $PLAN; fix the cause and run the same command again" >&2
+    else
+      echo "could not restore the folder; the plan is saved in $SAVED" >&2
+      return 0
+    fi
+  fi
+  rm -f "$SAVED"
+}
+
+publish() {
+  local dir base name line slug ref changes prs pr url title body="" status
+  PLAN=${1#./}
+  dir=$(repo_root "${2:-.}") || exit 1
+  cd "$dir" || exit 1
+  name=$(repo_key "$dir")
+
+  case "/$PLAN/" in
+    //*|*/../*|*'|'*|*$'\n'*) die "give the plan's path inside the repo, for example .plan/PLAN_name.md" ;;
+  esac
+  if [ ! -f "$PLAN" ] || [ -L "$PLAN" ]; then die "plan not found: $dir/$PLAN"; fi
+
+  lock_repo "$name" || die "this folder is in use by the loop or another agent-plan; try again later"
+
+  status=$(plan_get "$name" status)
+  [ -z "$status" ] || die "this repo already has a plan on its way: $(plan_get "$name" plan) ($status, PR #$(plan_get "$name" pr))"
+  load_registry
+  for line in "${REPO_LINES[@]}"; do
+    if [ "${line%%|*}" = "$dir" ]; then
+      [ "$(get_state "$name" result START)" = DONE ] \
+        || die "this repo is still busy with ${line#*|}; see agent-status"
+    elif [ "$(repo_key "${line%%|*}")" = "$name" ]; then
+      die "another registered repo is also named '$name'; rename one folder first"
+    fi
+  done
+
+  git check-ignore -q -- "$PLAN" && die "the plan is ignored by git, see .gitignore: $PLAN"
+  changes=$(other_changes "$PLAN")
+  [ -z "$changes" ] || die "commit or remove these files first, because the loop will delete them:
+$changes"
+
+  base=${3:-$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name)}
+  [ -n "$base" ] || die "can't find the default branch on GitHub; check origin and gh auth status"
+  git fetch -q --prune origin || die "can't fetch from origin; try again"
+  git rev-parse -q --verify "refs/remotes/origin/$base" > /dev/null || die "origin has no branch named $base"
+  if git rev-parse -q --verify "refs/heads/$base" > /dev/null \
+      && ! git merge-base --is-ancestor "refs/heads/$base" "refs/remotes/origin/$base"; then
+    die "$base has commits that are not on GitHub; push them first"
+  fi
+  git cat-file -e "refs/remotes/origin/$base:$PLAN" 2> /dev/null \
+    && die "$PLAN is already on $base; use agent-register, or another name for a new plan"
+
+  slug=$(branch_prefix "$PLAN"); slug=${slug#phase/}; slug=${slug%/}
+  ref="plan/$slug"
+  prs=$(gh pr list --head "$ref" --state all --limit 50 --json number,state,headRefName,isCrossRepository \
+    --jq ".[] | select(.headRefName == \"$ref\" and (.isCrossRepository | not)) | \"\(.number) \(.state)\"") \
+    || die "can't read the pull requests from GitHub; try again"
+  pr=$(awk '$2 == "OPEN" {print $1; exit}' <<< "$prs")
+  [ -z "$prs" ] || [ -n "$pr" ] || die "an earlier plan already used the branch $ref; give this plan another name"
+
+  # An earlier try may have left the branch here or on GitHub. Continue only if it holds nothing but the plan.
+  local from
+  for from in "refs/heads/$ref" "refs/remotes/origin/$ref"; do
+    git rev-parse -q --verify "$from" > /dev/null || continue
+    changes=$(git diff --name-only "refs/remotes/origin/$base...$from") || die "can't compare $ref with $base"
+    [ -z "$changes" ] || [ "$changes" = "$PLAN" ] || die "the branch $ref already exists with other changes; give this plan another name"
+  done
+  from="refs/remotes/origin/$ref"
+  git rev-parse -q --verify "$from" > /dev/null || from="refs/remotes/origin/$base"
+
+  title=$(plan_title "$PLAN" "$slug")
+  START=$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)
+  [ "$START" != "$ref" ] || START=$base
+  SAVED=$(mktemp)
+  cp "$PLAN" "$SAVED" || die "can't copy the plan"
+  trap 'undo_publish' EXIT
+  trap 'exit 130' INT TERM HUP
+  BRANCH=$ref
+
+  { git checkout -q -f --detach && git checkout -q -f --no-track -B "$ref" "$from"; } || die "can't create the branch $ref"
+  { mkdir -p "$(dirname "$PLAN")" && cp "$SAVED" "$PLAN" && git add -- "$PLAN"; } || die "can't add the plan"
+  if ! git diff --cached --quiet; then
+    git commit -q -m "plan: $title" || die "can't commit the plan"
+  fi
+  git push -q origin "refs/heads/$ref:refs/heads/$ref" || die "can't push the branch $ref"
+
+  if [ -z "$pr" ]; then
+    body=$(mktemp)
+    plan_pr_body "$PLAN" > "$body"
+    url=$(gh pr create --title "Plan: $title" --base "$base" --head "$ref" --body-file "$body" | tail -1)
+    rm -f "$body"
+    pr=${url##*/}
+    [[ "$pr" =~ ^[0-9]+$ ]] || die "the branch $ref is on GitHub, but the pull request could not be opened"
+  fi
+
+  plan_set "$name" plan "$PLAN"
+  plan_set "$name" base "$base"
+  plan_set "$name" dir "$dir"
+  plan_set "$name" pr "$pr"
+  plan_set "$name" status PR_OPEN     # last: a record without a status does not count
+  [ "$(plan_get "$name" status)" = PR_OPEN ] || die "pull request #$pr is open, but it could not be recorded in $PLANNING_DIR"
+
+  BRANCH=""                           # published: nothing to undo from here on
+  if git checkout -q "$base" && git merge -q --ff-only "refs/remotes/origin/$base"; then
+    git branch -q -D "$ref"
+  else
+    echo "warning: could not go back to $base" >&2
+  fi
+  echo "plan PR #$pr is open${url:+: $url}"
+  echo "Merge it to start phase 1. The loop checks every 5 minutes."
+  echo "WARNING: from then on only the loop should use this folder. Uncommitted work in it is deleted on every run."
+}
+
+# ---- check ------------------------------------------------------------------
+
+# Sends a message about a record, but not the same one again on the next tick.
+report_once() {
+  local name=$1 title=$2 body=$3
+  [ "$(plan_get "$name" reported)" = "$title $body" ] && return 0
+  plan_set "$name" reported "$title $body"
+  log "$name: $title: ${body//$'\n'/ }"
+  notify "$name: $title" "$body"
+}
+
+# Registers a merged plan. Whatever fails here is tried again on the next tick.
+start_merged_plan() {
+  local name=$1 dir=$2 plan=$3 base=$4 line active="" changes out
+  load_registry
+  for line in "${REPO_LINES[@]}"; do
+    [ "${line%%|*}" = "$dir" ] && active=${line#*|}
+  done
+  if [ "$active" = "$plan" ]; then
+    log "$name: $plan is already registered"
+    plan_drop "$name"
+    return 0
+  fi
+  if [ -n "$active" ] && [ "$(get_state "$name" result START)" != DONE ]; then
+    report_once "$name" "plan is waiting" "$plan is merged and starts when $active is done."
+    return 0
+  fi
+
+  changes=$(other_changes)
+  if [ -n "$changes" ]; then
+    report_once "$name" "plan can't start yet" "Commit or remove these files in $dir first:
+$(head -10 <<< "$changes")"
+    return 0
+  fi
+  git fetch -q --prune origin 2> /dev/null || return 0      # GitHub unreachable: try next tick
+  if ! out=$({ git checkout -q "$base" && git merge -q --ff-only "refs/remotes/origin/$base"; } 2>&1); then
+    report_once "$name" "plan can't start yet" "Could not update $base in $dir:
+$(tail -5 <<< "$out")"
+    return 0
+  fi
+  if ! out=$("$AGENT_HOME/agent-register" "$plan" "$dir" "$base" 2>&1); then
+    report_once "$name" "plan can't start yet" "$(tail -5 <<< "$out")
+To register it yourself, run: agent-plan cancel $dir"
+    return 0
+  fi
+  plan_drop "$name"
+  log "$name: registered $plan after its PR was merged"
+  notify "$name: plan approved" "$plan is merged. The loop now starts phase 1."
+}
+
+check_record() {
+  local name=$1 dir plan base pr state
+  lock_repo "$name" || return 0          # in use: try next tick
+  dir=$(plan_get "$name" dir)
+  plan=$(plan_get "$name" plan)
+  base=$(plan_get "$name" base)
+  pr=$(plan_get "$name" pr)
+  if [ ! -d "$dir/.git" ]; then
+    report_once "$name" "plan PR can't be checked" "The folder $dir is missing."
+    return 0
+  fi
+  cd "$dir" || return 0
+
+  if [ "$(plan_get "$name" status)" = PR_OPEN ]; then
+    state=$(gh pr view "$pr" --json state --jq .state 2> /dev/null) || return 0   # GitHub unreachable
+    case "$state" in
+      MERGED) plan_set "$name" status MERGED ;;
+      CLOSED)
+        plan_drop "$name"
+        log "$name: plan PR #$pr closed without merge"
+        notify "$name: plan dropped" "PR #$pr was closed without merging, so $plan will not start."
+        return 0 ;;
+      *) return 0 ;;
+    esac
+  fi
+  if [ "$(plan_get "$name" status)" = MERGED ]; then start_merged_plan "$name" "$dir" "$plan" "$base"; fi
+}
+
+check() {
+  local record name
+  [ -d "$PLANNING_DIR" ] || return 0
+  exec 6> "$LOCK_DIR/.check"
+  flock -n 6 || return 0
+  for record in "$PLANNING_DIR"/*/; do
+    name=$(basename "$record")
+    case "$(plan_get "$name" status)" in
+      PR_OPEN|MERGED) (check_record "$name") ;;     # a subshell, so its folder and lock end with it
+    esac
+  done
+}
+
+# ---- cancel -----------------------------------------------------------------
+
+cancel() {
+  local dir name pr
+  dir=$(repo_root "${1:-.}") || exit 1
+  name=$(repo_key "$dir")
+  lock_repo "$name" || die "this folder is in use; try again later"
+  [ "$(plan_get "$name" dir)" = "$dir" ] || die "no plan PR is recorded for $dir"
+  pr=$(plan_get "$name" pr)
+  plan_drop "$name"
+  echo "cancelled: $dir. Merging PR #$pr no longer starts the plan; close it on GitHub if you don't need it."
+}
+
+case "${1:-}" in
+  publish)
+    shift
+    if [ $# -lt 1 ] || [ $# -gt 3 ]; then usage; fi
+    publish "$@" ;;
+  cancel) shift; cancel "$@" ;;
+  check) check ;;
+  *) usage ;;
+esac

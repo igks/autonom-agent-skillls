@@ -32,5 +32,15 @@ for line in "${REPO_LINES[@]}"; do
   printf '%-24s %-20s %-5s %-18s %s\n' "$name" "$result" "$fails" "$pr" "$plan"
 done
 
+header="\n$(printf '%-24s %-20s %-24s %s' REPO PLANNING PLAN_PR PLAN)\n"
+for record in "$PLANNING_DIR"/*/; do
+  name=$(basename "$record")
+  status=$(plan_get "$name" status)
+  [ -n "$status" ] || continue
+  printf '%b' "$header"; header=""
+  pr=$(plan_get "$name" pr)
+  printf '%-24s %-20s %-24s %s\n' "$name" "$status" "${pr:+#$pr }" "$(plan_get "$name" plan)"
+done
+
 echo
 echo "Plan progress per repo: open the plan file's Status Board. Logs: $LOG_DIR"
